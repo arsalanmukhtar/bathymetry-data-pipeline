@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 import os
-import sys
-import subprocess
+import json
 import click
 import zipfile
-import shutil
+import subprocess
+import subprocess
+import numpy as np
+from osgeo import gdal
 
 
 # -----------------------------
@@ -75,94 +77,157 @@ def extract_zip(zip_path, extract_dir):
 def main(
     url, data_dir, tiles_dir, contours_dir, tilesize, precision, tileformat, interval
 ):
+    # Ask user what to run
+    download_data = input("Download data [y/n]: ").lower().strip() == 'y'
+    generate_tiles = input("Generate tiles [y/n]: ").lower().strip() == 'y'
+    generate_contours = input("Generate contours [y/n]: ").lower().strip() == 'y'
+
+    if not any([download_data, generate_tiles, generate_contours]):
+        print("❌ No operations selected. Exiting.")
+        return
+
     os.makedirs(data_dir, exist_ok=True)
     os.makedirs(tiles_dir, exist_ok=True)
     os.makedirs(contours_dir, exist_ok=True)
 
+    raster_file = None
+
     # -----------------------------
     # Step 1: Download
     # -----------------------------
-    print(f"⬇️ Downloading GEBCO dataset from {url} ...")
-    filename = os.path.basename(url.split("?")[0])  # remove query params
-    filepath = os.path.join(data_dir, filename)
-    if not os.path.exists(filepath):
-        run_command(["curl", "-L", url, "-o", filepath])
-    else:
-        print(f"✅ File already exists: {filepath}")
+    if download_data:
+        print(f"⬇️ Downloading GEBCO dataset from {url} ...")
+        filename = os.path.basename(url.split("?")[0])  # remove query params
+        filepath = os.path.join(data_dir, filename)
+        if not os.path.exists(filepath):
+            run_command(["curl", "-L", url, "-o", filepath])
+        else:
+            print(f"✅ File already exists: {filepath}")
 
-    # -----------------------------
-    # Step 1b: Extract if ZIP
-    # -----------------------------
-    if filepath.lower().endswith(".zip"):
-        raster_file = extract_zip(filepath, data_dir)
+        # Extract if ZIP
+        if filepath.lower().endswith(".zip"):
+            raster_file = extract_zip(filepath, data_dir)
+        else:
+            raster_file = filepath
     else:
-        raster_file = filepath
+        # Find existing raster file
+        for f in os.listdir(data_dir):
+            if f.lower().endswith((".nc", ".tif", ".tiff")):
+                raster_file = os.path.join(data_dir, f)
+                break
+        if not raster_file:
+            print("❌ No raster file found in data directory")
+            return
 
     # -----------------------------
     # Step 2: Generate Tiles
     # -----------------------------
-    print("⚙️ Preparing raster for tiling...")
-    vrt_path = os.path.join(
-        "/tmp", f"{os.path.splitext(os.path.basename(raster_file))[0]}_scaled.vrt"
-    )
-    run_command(
-        ["gdal_translate", "-of", "VRT", "-ot", "Byte", "-scale", raster_file, vrt_path]
-    )
-    print("🖼 Generating raster tiles...")
-    run_command(
-        [
-            "gdal2tiles.py",
-            "--tilesize",
-            str(tilesize),
-            "--resampling",
-            "bilinear",
-            "--xyz",
-            vrt_path,
-            tiles_dir,
-        ]
-    )
-    print(f"✅ Tiles written to {tiles_dir}")
+    if generate_tiles:
+        print("⚙️ Preparing raster for tiling...")
+
+        color_txt = os.path.join("/tmp", "bathymetry_colors.txt")
+        palette_file = os.path.join(os.path.dirname(__file__), "color_palette.txt")
+
+        # Read palette from file
+        if not os.path.exists(palette_file):
+            raise RuntimeError(f"Color palette file not found: {palette_file}")
+        palette = []
+        with open(palette_file, "r") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    rgb = tuple(map(int, line.split()))
+                    if len(rgb) != 3:
+                        raise ValueError(f"Invalid RGB line: {line}")
+                    palette.append(rgb)
+        n_colors = len(palette)
+        if n_colors < 2:
+            raise ValueError("Palette must have at least 2 colors")
+
+        # -----------------------------
+        # Get raster min/max values
+        # -----------------------------
+        print("📊 Extracting raster info...")
+
+        ds = gdal.Open(raster_file)
+        band = ds.GetRasterBand(1)
+        stats = band.GetStatistics(True, True)  # approximate=True
+        min_val, max_val = stats[0], stats[1]
+        print(f"📏 Preparing color ramp intervals ({min_val:.2f} → {max_val:.2f})")
+
+        # Generate ramp values: split min->max according to number of colors
+        values = np.linspace(min_val, max_val, n_colors)
+        with open(color_txt, "w") as f:
+            for val, rgb in zip(values, palette):
+                f.write(f"{int(val)} {rgb[0]} {rgb[1]} {rgb[2]}\n")
+        print(
+            f"🎨 Generated color ramp → {color_txt} ({min_val:.2f} → {max_val:.2f}, {n_colors} steps)"
+        )
+
+        # Apply color relief
+        colored_tif = os.path.join(
+            "/tmp", f"{os.path.splitext(os.path.basename(raster_file))[0]}_colored.tif"
+        )
+        run_command(
+            ["gdaldem", "color-relief", raster_file, color_txt, colored_tif, "-alpha"]
+        )
+
+        # Use the colored GeoTIFF for tiling
+        vrt_path = colored_tif
+        print("🖼 Generating raster tiles...")
+        run_command(
+            [
+                "gdal2tiles.py",
+                "--tilesize",
+                str(tilesize),
+                "--resampling",
+                "bilinear",
+                "--xyz",
+                vrt_path,
+                tiles_dir,
+            ]
+        )
+        print(f"✅ Tiles written to {tiles_dir}")
 
     # -----------------------------
-    # Step 3: Clip raster for contours
+    # Step 3: Generate Contours
     # -----------------------------
-    clipped_raster = os.path.join(
-        "/tmp", f"{os.path.splitext(os.path.basename(raster_file))[0]}_clipped.tif"
-    )
-    clip_raster_to_bounds(raster_file, clipped_raster)
+    if generate_contours:
+        # Clip raster for contours
+        clipped_raster = os.path.join(
+            "/tmp", f"{os.path.splitext(os.path.basename(raster_file))[0]}_clipped.tif"
+        )
+        clip_raster_to_bounds(raster_file, clipped_raster)
 
-    # -----------------------------
-    # Step 4: Generate Contours
-    # -----------------------------
-    base_name = os.path.splitext(os.path.basename(raster_file))[0]
-    fgb_output = os.path.join(contours_dir, f"{base_name}.fgb")
-    geojsons_output = os.path.join(contours_dir, f"{base_name}.geojsons")
+        base_name = os.path.splitext(os.path.basename(raster_file))[0]
+        fgb_output = os.path.join(contours_dir, f"{base_name}.fgb")
+        geojsons_output = os.path.join(contours_dir, f"{base_name}.geojsons")
 
-    print("⚡ Generating FlatGeobuf contours...")
-    run_command(
-        [
-            "bathy-pipeline",
-            "generate-contours",
-            clipped_raster,
-            fgb_output,
-            "--interval",
-            str(interval),
-        ]
-    )
+        print("⚡ Generating FlatGeobuf contours...")
+        run_command(
+            [
+                "bathy-pipeline",
+                "generate-contours",
+                clipped_raster,
+                fgb_output,
+                "--interval",
+                str(interval),
+            ]
+        )
 
-    print("⚡ Generating GeoJSONSeq contours...")
-    run_command(
-        [
-            "bathy-pipeline",
-            "generate-contours",
-            clipped_raster,
-            geojsons_output,
-            "--interval",
-            str(interval),
-        ]
-    )
+        print("⚡ Generating GeoJSONSeq contours...")
+        run_command(
+            [
+                "bathy-pipeline",
+                "generate-contours",
+                clipped_raster,
+                geojsons_output,
+                "--interval",
+                str(interval),
+            ]
+        )
 
-    print("🎉 All steps completed successfully!")
+    print("🎉 Selected pipeline steps completed successfully!")
 
 
 if __name__ == "__main__":
